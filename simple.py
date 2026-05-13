@@ -5,11 +5,13 @@ import serial
 import threading
 import queue
 import numpy as np
+import pandas as pd
+from datetime import datetime
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget,
     QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QComboBox
+    QPushButton, QLabel, QComboBox, QFileDialog
 )
 from PyQt5.QtCore import QTimer
 
@@ -69,21 +71,30 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("VRMS and Gain Analyzer")
-        self.setGeometry(100, 100, 1400, 900)
+        self.setGeometry(100, 100, 1450, 920)
 
         # Configuration
-        self.window_size = 1024
-        self.half_size = 512
-        self.plot2_start = 550
+        self.window_size = 1025
+        self.ch1_start = 1
+        self.ch1_end = 512
+        self.ch2_start = 551
+        self.ch2_end = 1024
+        self.freq_index = 1025
+        
+        self.ch1_start_0 = self.ch1_start - 1
+        self.ch1_end_0 = self.ch1_end
+        self.ch2_start_0 = self.ch2_start - 1
+        self.ch2_end_0 = self.ch2_end
+        self.freq_index_0 = self.freq_index - 1
 
         self.packet_buffer = []
-        
-        # ADC to Voltage
+        self.raw_packets = []          # ← NEW: Store raw ADC values
         self.conversion_factor = 3.3 / 4096 
 
-        # Data for Plot 3 - Gain History
+        # History for Gain vs Frequency
+        self.freq_history = []
         self.gain_history = []
-        self.max_gain_points = 300   # Keep last 300 points
+        self.max_points = 300
 
         self.current_vrms_ch1 = 0.0
         self.current_vrms_ch2 = 0.0
@@ -115,45 +126,51 @@ class MainWindow(QMainWindow):
         self.disconnect_btn.setEnabled(False)
         top.addWidget(self.disconnect_btn)
 
-        self.clear_btn = QPushButton("Clear Waveform Plots")
+        self.clear_btn = QPushButton("Clear Waveforms")
         top.addWidget(self.clear_btn)
 
         self.clear_all_btn = QPushButton("Clear All Data")
         top.addWidget(self.clear_all_btn)
+
+        self.download_btn = QPushButton("Download Raw Data (CSV/Excel)")
+        self.download_btn.clicked.connect(self.download_raw_csv)
+        top.addWidget(self.download_btn)
 
         self.stats_label = QLabel("Waiting for data...")
         top.addWidget(self.stats_label)
 
         layout.addLayout(top)
 
-        # Plot 1: Channel 1 (Input)
+        # Plot 1: Channel 1
         self.plot1 = pg.PlotWidget()
         self.plot1.setBackground("w")
-        self.plot1.setTitle("Channel 1 - Input Signal (Samples 0-511)")
         self.plot1.setLabel("left", "Voltage (V)")
-        self.plot1.setLabel("bottom", "Sample")
+        self.plot1.setLabel("bottom", "Sample Number")
         self.plot1.showGrid(x=True, y=True)
         self.curve1 = self.plot1.plot(pen='b')
         layout.addWidget(self.plot1)
 
-        # Plot 2: Channel 2 (Output)
+        # Plot 2: Channel 2
         self.plot2 = pg.PlotWidget()
         self.plot2.setBackground("w")
-        self.plot2.setTitle("Channel 2 - Output Signal (Samples 550-1023)")
         self.plot2.setLabel("left", "Voltage (V)")
-        self.plot2.setLabel("bottom", "Sample")
+        self.plot2.setLabel("bottom", "Sample Number")
         self.plot2.showGrid(x=True, y=True)
         self.curve2 = self.plot2.plot(pen='r')
         layout.addWidget(self.plot2)
 
-        # Plot 3: Gain (dB) History
+        # Plot 3: Gain vs Frequency
         self.plot3 = pg.PlotWidget()
         self.plot3.setBackground("w")
-        self.plot3.setTitle("Gain (dB) - History")
         self.plot3.setLabel("left", "Gain (dB)")
-        self.plot3.setLabel("bottom", "Update Count")
+        self.plot3.setLabel("bottom", "Frequency (Hz)")
         self.plot3.showGrid(x=True, y=True)
-        self.curve3 = self.plot3.plot(pen=pg.mkPen('g', width=2))
+        self.curve3 = self.plot3.plot(pen=pg.mkPen('g', width=2), symbol='o', symbolSize=6)
+        
+        self.plot3.setYRange(-100, 20)
+        self.plot3.setXRange(10, 50000)
+        self.plot3.setLogMode(x=True)
+        
         layout.addWidget(self.plot3)
 
         container = QWidget()
@@ -169,26 +186,9 @@ class MainWindow(QMainWindow):
 
         self.scan_ports()
 
-        # Timer for updating plots
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_plot)
         self.timer.start(30)
-
-    # ---------------- FREQUENCY ESTIMATION (still available for stats) ---------------- #
-    def estimate_frequency(self, signal, fs=10000.0):
-        if len(signal) < 64:
-            return 0.0
-
-        signal = signal - np.mean(signal)
-        N = len(signal)
-        fft_vals = np.fft.rfft(signal)
-        freqs = np.fft.rfftfreq(N, 1/fs)
-
-        magnitude = np.abs(fft_vals)[1:]
-        peak_idx = np.argmax(magnitude) + 1
-        freq = freqs[peak_idx]
-
-        return freq if 10 < freq < 50000 else 0.0
 
     # ---------------- PORT SCAN ---------------- #
     def scan_ports(self):
@@ -202,6 +202,8 @@ class MainWindow(QMainWindow):
 
         self.q = queue.Queue()
         self.packet_buffer = []
+        self.raw_packets.clear()
+        self.freq_history.clear()
         self.gain_history.clear()
 
         self.thread = SerialThread(port, baud, self.q)
@@ -222,34 +224,93 @@ class MainWindow(QMainWindow):
         self.packet_buffer = []
         self.curve1.setData([], [])
         self.curve2.setData([], [])
-        self.stats_label.setText("Waveform plots cleared")
+        self.stats_label.setText("Waveforms cleared")
 
     def clear_all_data(self):
         self.packet_buffer = []
+        self.raw_packets.clear()
+        self.freq_history.clear()
         self.gain_history.clear()
-        self.curve1.setData([], [])
-        self.curve2.setData([], [])
-        self.update_gain_plot()
+        self.update_gain_vs_freq_plot()
         self.stats_label.setText("All data cleared")
 
-    # ---------------- UPDATE GAIN PLOT ---------------- #
-    def update_gain_plot(self):
-        if len(self.gain_history) > 0:
-            x = np.arange(len(self.gain_history))
-            self.plot3.clear()
+    # ================== DOWNLOAD RAW DATA ==================
+    def download_raw_csv(self):
+        if not self.raw_packets:
+            self.stats_label.setText("No raw data to export!")
+            return
+
+        # Create DataFrame: Each row = one full packet
+        df = pd.DataFrame(self.raw_packets)
+        df.insert(0, 'Packet_ID', range(len(df)))   # Add packet number
+
+        # Rename columns
+        df.columns = ['Packet_ID'] + [f'Sample_{i}' for i in range(self.window_size)]
+
+        # Generate default filename
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_name = f"raw_adc_data_{timestamp}.csv"
+
+        options = QFileDialog.Options()
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Raw Data",
+            default_name,
+            "CSV Files (*.csv);;Excel Files (*.xlsx)",
+            options=options
+        )
+
+        if file_path:
+            try:
+                if file_path.endswith('.xlsx'):
+                    df.to_excel(file_path, index=False)
+                    self.stats_label.setText(f"Raw data exported to Excel: {file_path}")
+                else:
+                    if not file_path.endswith('.csv'):
+                        file_path += '.csv'
+                    df.to_csv(file_path, index=False)
+                    self.stats_label.setText(f"Raw data exported to CSV: {file_path}")
+            except Exception as e:
+                self.stats_label.setText(f"Export Error: {str(e)}")
+
+    # ---------------- UPDATE GAIN vs FREQUENCY PLOT ---------------- #
+    def update_gain_vs_freq_plot(self):
+        self.plot3.clear()
+        if len(self.freq_history) > 0:
             self.curve3 = self.plot3.plot(
-                x, 
+                self.freq_history,
                 self.gain_history,
                 pen=pg.mkPen('g', width=2),
-                symbol='o' if len(self.gain_history) < 80 else None,
-                symbolSize=5,
-                symbolBrush=(0, 255, 0)
+                symbol='o',
+                symbolSize=7,
+                symbolBrush=(0, 200, 0)
             )
-            self.plot3.autoRange()
+        else:
+            self.curve3 = self.plot3.plot([], [], pen=pg.mkPen('g', width=2))
+
+        self.plot3.setYRange(-100, 20)
+
+    def add_gain_vs_freq_point(self, frequency, gain_db):
+        if frequency > 0:
+            if len(self.freq_history) > 0 and abs(self.freq_history[-1] - frequency) < 1.0:
+                self.gain_history[-1] = gain_db
+                return
+            
+            self.freq_history.append(frequency)
+            self.gain_history.append(gain_db)
+            
+            if len(self.freq_history) > self.max_points:
+                self.freq_history.pop(0)
+                self.gain_history.pop(0)
+            
+            if len(self.freq_history) > 1 and self.freq_history[-1] < self.freq_history[-2]:
+                combined = sorted(zip(self.freq_history, self.gain_history))
+                self.freq_history, self.gain_history = zip(*combined)
+                self.freq_history = list(self.freq_history)
+                self.gain_history = list(self.gain_history)
 
     # ---------------- MAIN UPDATE LOOP ---------------- #
     def update_plot(self):
-        # Collect data from queue
         while not self.q.empty():
             try:
                 val = self.q.get_nowait()
@@ -258,60 +319,65 @@ class MainWindow(QMainWindow):
                 break
 
         if len(self.packet_buffer) >= self.window_size:
-            data = np.array(self.packet_buffer[:self.window_size])
+            # Store raw packet (before any slicing)
+            raw_packet = self.packet_buffer[:self.window_size]
+            self.raw_packets.append(raw_packet[:])   # ← Save raw copy
 
-            # Split channels
-            ch1_raw = data[:self.half_size]
-            ch2_raw = data[self.plot2_start:self.window_size]
+            data = np.array(raw_packet)
+            
+            ch1_raw = data[self.ch1_start_0:self.ch1_end_0]
+            ch2_raw = data[self.ch2_start_0:self.ch2_end_0]
+            
+            if len(data) > self.freq_index_0:
+                self.current_frequency = data[self.freq_index_0]
 
-            # Convert to voltage
             ch1_v = ch1_raw * self.conversion_factor 
             ch2_v = ch2_raw * self.conversion_factor 
 
-        
+            self.current_vrms_ch1 = np.max(ch1_v) - np.min(ch1_v) if len(ch1_v) > 0 else 0.0
+            self.current_vrms_ch2 = np.max(ch2_v) - np.min(ch2_v) if len(ch2_v) > 0 else 0.0
 
-            # Calculate VRMS (Peak-to-Peak)
-            self.current_vrms_ch1 = np.max(ch1_v) - np.min(ch1_v)
-            self.current_vrms_ch2 = np.max(ch2_v) - np.min(ch2_v)
-
-            # Calculate Gain in dB
             if self.current_vrms_ch1 > 0.01:
                 self.current_gain_db = 20 * np.log10(self.current_vrms_ch2 / self.current_vrms_ch1)
             else:
-                self.current_gain_db = 0.0
+                self.current_gain_db = -100.0
 
-            # Estimate Frequency (kept for status only)
-            self.current_frequency = self.estimate_frequency(ch1_v, fs=10000.0)
+            self.add_gain_vs_freq_point(self.current_frequency, self.current_gain_db)
+            self.update_gain_vs_freq_plot()
 
-            # === ADD TO GAIN HISTORY ===
-            self.gain_history.append(self.current_gain_db)
-            if len(self.gain_history) > self.max_gain_points:
-                self.gain_history.pop(0)
+            self.plot1.setTitle(
+                f"<span style='color: blue;font-weight:500'>"
+                f"Channel 1 - Input Signal (Samples {self.ch1_start}-{self.ch1_end}) | "
+                f"VRMS = {self.current_vrms_ch1:.4f} V"
+                f"</span>"
+            )
 
-            self.update_gain_plot()
+            self.plot2.setTitle(
+                f"<span style='color: blue;font-weight:500'>"
+                f"Channel 2 - Output Signal (Samples {self.ch2_start}-{self.ch2_end}) | "
+                f"VRMS = {self.current_vrms_ch2:.4f} V"
+                f"</span>"
+            )
 
-            # Plot waveforms
-            x1 = np.arange(self.half_size)
-            x2 = np.arange(self.plot2_start, self.window_size)
+            self.plot3.setTitle(
+                f"<span style='color: blue;font-weight:500'>"
+                f"Gain vs Frequency (Freq = {self.current_frequency:.1f} Hz) | "
+                f"Gain = {self.current_gain_db:.2f} dB"
+                f"</span>"
+            )
+
+            x1 = np.arange(self.ch1_start, self.ch1_end + 1)
+            x2 = np.arange(self.ch2_start, self.ch2_end + 1)
 
             self.curve1.setData(x1, ch1_v)
             self.curve2.setData(x2, ch2_v)
 
-            self.plot1.setXRange(0, self.half_size - 1)
-            self.plot2.setXRange(self.plot2_start, self.window_size - 1)
+            self.plot1.setXRange(self.ch1_start, self.ch1_end)
+            self.plot2.setXRange(self.ch2_start, self.ch2_end)
             self.plot1.enableAutoRange(axis='y')
             self.plot2.enableAutoRange(axis='y')
 
-            # Update Status
-            self.stats_label.setText(
-                f"Freq: {self.current_frequency:.1f} Hz | "
-                f"VRMS Ch1: {self.current_vrms_ch1:.4f} V | "
-                f"VRMS Ch2: {self.current_vrms_ch2:.4f} V | "
-                f"Gain: {self.current_gain_db:.2f} dB | "
-                f"Points: {len(self.gain_history)}"
-            )
-
-            # Sliding buffer
+            # Keep remaining data
             self.packet_buffer = self.packet_buffer[self.window_size:]
 
 
